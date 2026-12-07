@@ -6,19 +6,17 @@ passa pelo servidor HTTP de verdade: porta, cabeçalhos, status e arquivos está
 Não é preciso iniciar a aplicação manualmente.
 """
 import json
-import os
 import tempfile
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-# Banco temporário para não gravar no histórico real. Definido antes de importar o app.
-os.environ["SIMULACOES_DB"] = os.path.join(tempfile.mkdtemp(), "teste_servidor.db")
+import pytest
+from werkzeug.serving import make_server
 
-import pytest  # noqa: E402
-from werkzeug.serving import make_server  # noqa: E402
-
-from app import app as flask_app  # noqa: E402
+from app import create_app
+from configuracao import Configuracao
 
 EXEMPLO = {
     "status_checking_account": "A11",
@@ -35,6 +33,8 @@ EXEMPLO = {
 @pytest.fixture(scope="module")
 def servidor_url():
     """Sobe o servidor em uma porta livre, em uma thread, e o derruba ao final dos testes."""
+    configuracao = Configuracao(caminho_banco=str(Path(tempfile.mkdtemp()) / "teste_servidor.db"))
+    flask_app = create_app(configuracao)
     flask_app.config["TESTING"] = True
     servidor = make_server("127.0.0.1", 0, flask_app, threaded=True)
     thread = threading.Thread(target=servidor.serve_forever, daemon=True)

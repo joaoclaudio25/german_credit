@@ -10,30 +10,74 @@ O projeto classifica solicitantes de crédito como **bons pagadores (0)** ou **m
 
 ## 1. Arquitetura
 
-```
- GitHub (german_credit.csv)
-          │
-          ▼
- Google Colab ── MachineLearning/treino.ipynb
-          │
-          │ exporta o pipeline completo
-          ▼
- api/model/modelo_risco_credito.joblib
-          │
-          ▼
- API Flask (api/app.py) ◄──────────► Portal web (front/: HTML, CSS, JS)
-          │                              │
-          ├── SQLite (api/data/simulacoes.db)   histórico de simulações salvas
-          └── CSV da base (MachineLearning/data) aba "Base histórica"
+O desenho completo, em vetor, está em [`docs/arquitetura.svg`](docs/arquitetura.svg). Abaixo, a mesma visão em forma de diagrama (renderizado pelo GitHub):
+
+```mermaid
+flowchart TB
+  subgraph Cliente
+    colab[Google Colab<br/>treino.ipynb]
+    nav[Navegador<br/>front/]
+  end
+  subgraph HTTP[Camada HTTP - Flask]
+    rp[rotas_predicao.py]
+    rs[rotas_simulacoes.py]
+    rb[rotas_base.py]
+  end
+  subgraph Servicos[Serviços]
+    sp[ServicoPredicao]
+    ss[ServicoSimulacoes]
+    bh[BaseHistorica]
+  end
+  subgraph Contratos[Interfaces]
+    mp[[ModeloPreditivo]]
+    rep[[RepositorioSimulacoes]]
+  end
+  subgraph Impl[Implementações]
+    mr[ModeloRisco<br/>joblib]
+    rq[RepositorioSqlite]
+  end
+  colab -- exporta .joblib --> mr
+  nav -- JSON via HTTP --> rp & rs & rb
+  rp --> sp
+  rs --> ss
+  rb --> bh
+  ss --> sp
+  sp --> mp
+  ss --> rep
+  mr -. implementa .-> mp
+  rq -. implementa .-> rep
+  bh --> csv[(german_credit.csv)]
+  rq --> db[(simulacoes.db)]
 ```
 
 | Componente | Responsabilidade |
 |---|---|
 | `MachineLearning/treino.ipynb` | Carga, pré-processamento, modelagem, otimização, avaliação e exportação do modelo. |
 | `api/model/` | Pipeline treinado (`prep` + `clf`), carregado uma vez na inicialização da API. |
-| `api/app.py` | Endpoints de predição, de histórico e da base histórica. Também entrega o portal. |
+| `api/app.py` | Fábrica `create_app()`: monta as dependências, registra as rotas e trata erros. |
+| `api/rotas_*.py` | Rotas HTTP. Leem a requisição, chamam um serviço e devolvem JSON. |
+| `api/servicos.py` | Regras de negócio: predição, simulações salvas e consultas da base. |
+| `api/validacao.py` | Valida a entrada da simulação contra a lista de códigos aceitos. |
+| `api/modelo.py`, `api/repositorio.py`, `api/base_historica.py` | Implementações concretas: modelo joblib, SQLite e leitura do CSV. |
 | `api/data/simulacoes.db` | Banco SQLite com as simulações que o usuário decidiu salvar. Criado automaticamente. |
 | `front/` | Portal em HTML, CSS e JavaScript puro, com três abas: calcular, histórico e base histórica. |
+
+### 1.1 Princípios SOLID aplicados
+
+A API foi organizada seguindo os cinco princípios SOLID. A tabela mostra como cada um aparece no código.
+
+| Princípio | Como foi aplicado | Onde está |
+|---|---|---|
+| **S**: responsabilidade única | Cada módulo tem um motivo para mudar: validação, modelo, persistência, consultas da base, regras de negócio e HTTP. | `validacao.py`, `modelo.py`, `repositorio.py`, `base_historica.py`, `servicos.py`, `rotas_*.py` |
+| **O**: aberto/fechado | Uma nova rota é um novo blueprint registrado em `create_app`. Um novo banco é uma nova classe com os mesmos métodos. Nenhum serviço precisa mudar. | `app.py`, `repositorio.py` |
+| **L**: substituição de Liskov | Qualquer objeto que cumpra a interface `ModeloPreditivo` substitui o modelo real sem quebrar a API. Isso é testado com um modelo falso. | `modelo.py`, `tests/test_api.py` |
+| **I**: segregação de interfaces | As interfaces são pequenas. `ModeloPreditivo` tem um método. `RepositorioSimulacoes` tem três. Quem só calcula risco não depende do banco. | `modelo.py`, `repositorio.py` |
+| **D**: inversão de dependência | Os serviços recebem o modelo e o repositório pelo construtor. `create_app` monta as implementações, e os testes injetam um banco temporário e um modelo falso. | `servicos.py`, `app.py` |
+
+Efeitos colaterais da refatoração, verificados comparando as respostas da versão anterior com a atual em 17 requisições diferentes (status e corpo JSON iguais):
+
+- Os erros de validação e de base são convertidos em respostas JSON em um único lugar, o tratador de erros de `app.py`.
+- O modo de depuração do Flask agora fica **desligado por padrão**. Ele só é ligado com `FLASK_DEBUG=1`.
 
 **Decisões de arquitetura**
 
@@ -48,6 +92,8 @@ O projeto classifica solicitantes de crédito como **bons pagadores (0)** ou **m
 ```
 mvp-risco-credito/
 ├── README.md
+├── docs/
+│   └── arquitetura.svg         # desenho de arquitetura
 ├── requirements.txt
 ├── pytest.ini
 ├── .gitignore
@@ -57,12 +103,24 @@ mvp-risco-credito/
 │   └── data/
 │       └── german_credit.csv   # cópia local do dataset (a API lê daqui)
 ├── api/
-│   ├── app.py                  # API Flask
+│   ├── app.py                  # create_app(): monta a aplicação
+│   ├── configuracao.py         # caminhos e parâmetros de negócio
+│   ├── erros.py                # ErroRequisicao (status e corpo JSON)
+│   ├── validacao.py            # valida a entrada da simulação
+│   ├── modelo.py               # ModeloPreditivo (interface) e ModeloRisco (joblib)
+│   ├── servicos.py             # ServicoPredicao, ServicoSimulacoes e Servicos
+│   ├── repositorio.py          # RepositorioSimulacoes (interface) e RepositorioSqlite
+│   ├── base_historica.py       # consultas sobre a base histórica
+│   ├── rotas_comum.py          # utilitários compartilhados pelas rotas
+│   ├── rotas_predicao.py       # POST /api/predict
+│   ├── rotas_simulacoes.py     # /api/simulacoes
+│   ├── rotas_base.py           # /api/base/*
 │   ├── model/
 │   │   └── modelo_risco_credito.joblib
 │   ├── data/                   # criado na primeira execução (SQLite)
 │   └── tests/
-│       └── test_api.py
+│       ├── test_api.py         # 17 testes com o cliente de teste do Flask
+│       └── test_api_servidor.py # 12 testes com servidor HTTP real
 └── front/
     ├── index.html
     ├── css/style.css
@@ -155,7 +213,9 @@ python api/app.py
 
 Depois de iniciar, abra `http://127.0.0.1:5000/` no navegador.
 
-Os testes do PyTest verificam os endpoints da API, o histórico de simulações e a base histórica. Eles criam um banco SQLite temporário, então não alteram o histórico real.
+O modo de depuração do Flask vem desligado. Para ligá-lo localmente, use `FLASK_DEBUG=1 python api/app.py`. Não deixe o modo de depuração ligado em um ambiente exposto à rede.
+
+Ao final, `python -m pytest` deve mostrar `29 passed`. Os testes do PyTest verificam os endpoints da API, o histórico de simulações e a base histórica. Eles criam um banco SQLite temporário, então não alteram o histórico real.
 
 ---
 

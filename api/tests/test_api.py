@@ -1,11 +1,11 @@
-import os
 import tempfile
+from pathlib import Path
 
-# Banco temporário para os testes, definido antes de importar o app.
-os.environ["SIMULACOES_DB"] = os.path.join(tempfile.mkdtemp(), "teste.db")
+import pytest
 
-import pytest  # noqa: E402
-from app import app as flask_app  # noqa: E402
+from app import create_app
+from configuracao import Configuracao
+from validacao import validar_entrada
 
 EXEMPLO = {
     "status_checking_account": "A11",
@@ -19,9 +19,30 @@ EXEMPLO = {
 }
 
 
+class ModeloFalso:
+    """Substituto do modelo real, com probabilidade fixa. Usado para testar a rota isoladamente."""
+
+    def __init__(self, probabilidade):
+        self._probabilidade = probabilidade
+
+    def probabilidade_mau_pagador(self, entrada):
+        return self._probabilidade
+
+
+def configuracao_de_teste():
+    """Usa um banco temporário, para não alterar o histórico real."""
+    return Configuracao(caminho_banco=str(Path(tempfile.mkdtemp()) / "teste.db"))
+
+
+@pytest.fixture(scope="module")
+def flask_app():
+    app = create_app(configuracao_de_teste())
+    app.config["TESTING"] = True
+    return app
+
+
 @pytest.fixture
-def client():
-    flask_app.config["TESTING"] = True
+def client(flask_app):
     with flask_app.test_client() as c:
         yield c
 
@@ -125,3 +146,19 @@ def test_registros_paginacao(client):
     dados = client.get("/api/base/registros?pagina=2&tamanho=10").get_json()
     assert dados["pagina"] == 2
     assert len(dados["itens"]) == 10
+
+
+# ---------- Injeção de dependência e validação ----------
+
+def test_rota_usa_o_modelo_injetado():
+    app = create_app(configuracao_de_teste(), modelo=ModeloFalso(0.9))
+    resposta = app.test_client().post("/api/predict", json=EXEMPLO)
+    dados = resposta.get_json()
+    assert dados["probabilidade_mau_pagador"] == 0.9
+    assert dados["mau_pagador"] is True
+
+
+def test_validar_entrada_devolve_as_oito_features():
+    entrada = validar_entrada(EXEMPLO)
+    assert set(entrada) == set(EXEMPLO)
+    assert entrada["age"] == 35.0
